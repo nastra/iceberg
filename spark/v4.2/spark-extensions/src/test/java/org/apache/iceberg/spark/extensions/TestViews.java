@@ -391,6 +391,102 @@ public class TestViews extends ExtensionsTestBase {
   }
 
   @Test
+  public void readFromSelectStarViewAfterAddingColumnFirst() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void readFromSelectStarViewAfterAddingColumnInTheMiddle() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col DOUBLE AFTER id", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterDroppingColumn() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s DROP COLUMN data", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "[INCOMPATIBLE_VIEW_SCHEMA_CHANGE] The SQL query of view `%s`.`%s`.`%s` has an "
+                + "incompatible schema change and column data cannot be resolved. Expected 1 "
+                + "columns named data but got [].\nPlease try to re-create the view by running: "
+                + "CREATE OR REPLACE VIEW %s.%s.%s AS SELECT * FROM %s. SQLSTATE: 51024",
+            catalogName, NAMESPACE, viewName, catalogName, NAMESPACE, viewName, tableName);
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterRenamingColumn() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s RENAME COLUMN data TO payload", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "[INCOMPATIBLE_VIEW_SCHEMA_CHANGE] The SQL query of view `%s`.`%s`.`%s` has an "
+                + "incompatible schema change and column data cannot be resolved. Expected 1 "
+                + "columns named data but got [].\nPlease try to re-create the view by running: "
+                + "CREATE OR REPLACE VIEW %s.%s.%s AS SELECT * FROM %s. SQLSTATE: 51024",
+            catalogName, NAMESPACE, viewName, catalogName, NAMESPACE, viewName, tableName);
+  }
+
+  @Test
+  public void readFromViewWithExplicitColumnsAfterAddingColumnFirst() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("explicitColumnsView");
+    sql("CREATE VIEW %s AS SELECT id, data FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void readFromSelectStarViewAfterAddingColumnLast() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
   public void readFromViewHiddenByTempView() throws NoSuchTableException {
     insertRows(10);
     String viewName = viewName("viewHiddenByTempView");

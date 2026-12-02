@@ -290,6 +290,101 @@ public class TestViews extends ExtensionsTestBase {
   }
 
   @Test
+  public void readFromSelectStarViewFailsAfterAddingColumnFirst() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "Cannot read view %s: expected query column `id` at position 0 but found `new_col`. "
+                + "Re-create the view by running CREATE OR REPLACE VIEW",
+            viewName);
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterAddingColumnInTheMiddle()
+      throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col DOUBLE AFTER id", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "Cannot read view %s: expected query column `data` at position 1 but found `new_col`. "
+                + "Re-create the view by running CREATE OR REPLACE VIEW",
+            viewName);
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterDroppingColumn() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s DROP COLUMN data", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "Cannot read view %s: expected query column `data` at position 1 but found no column. "
+                + "Re-create the view by running CREATE OR REPLACE VIEW",
+            viewName);
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterRenamingColumn() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s RENAME COLUMN data TO payload", tableName);
+
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "Cannot read view %s: expected query column `data` at position 1 but found `payload`. "
+                + "Re-create the view by running CREATE OR REPLACE VIEW",
+            viewName);
+  }
+
+  @Test
+  public void readFromViewWithExplicitColumnsAfterAddingColumnFirst() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("explicitColumnsView");
+    sql("CREATE VIEW %s AS SELECT id, data FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void readFromSelectStarViewAfterAddingColumnLast() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("selectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
   public void readFromViewHiddenByTempView() throws NoSuchTableException {
     insertRows(10);
     String viewName = viewName("viewHiddenByTempView");
@@ -2172,6 +2267,28 @@ public class TestViews extends ExtensionsTestBase {
           assertThat(sql("SELECT * FROM %s ORDER BY id", viewName))
               .containsExactly(row(1L), row(2L), row(3L));
         });
+  }
+
+  @Test
+  public void readFromSelectStarViewFailsAfterAddingColumnFirstUnderCompensation()
+      throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("compensatedSelectStarView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s", viewName, tableName);
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    withSQLConf(
+        ImmutableMap.of(
+            SparkSQLProperties.VIEW_SCHEMA_BINDING_MODE,
+            SparkSQLProperties.VIEW_SCHEMA_MODE_COMPENSATION),
+        () ->
+            assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+                .isInstanceOf(AnalysisException.class)
+                .hasMessage(
+                    "Cannot read view %s: expected query column `id` at position 0 but found "
+                        + "`new_col`. Re-create the view by running CREATE OR REPLACE VIEW",
+                    viewName));
   }
 
   @Test

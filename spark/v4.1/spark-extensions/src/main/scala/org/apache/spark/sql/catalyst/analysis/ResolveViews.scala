@@ -21,10 +21,15 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.iceberg.spark.SparkSQLProperties
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.analysis.ResolveViews.GetViewColumnByOrdinal
 import org.apache.spark.sql.catalyst.analysis.ViewUtil.IcebergViewHelper
 import org.apache.spark.sql.catalyst.expressions.Alias
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.expressions.LeafExpression
+import org.apache.spark.sql.catalyst.expressions.NonSQLExpression
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.expressions.Unevaluable
 import org.apache.spark.sql.catalyst.expressions.UpCast
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -39,6 +44,7 @@ import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.LookupCatalog
 import org.apache.spark.sql.connector.catalog.View
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.types.DataType
 import org.apache.spark.sql.types.MetadataBuilder
 
 case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with LookupCatalog {
@@ -64,6 +70,11 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
         .map(_ => ResolvedV2View(catalog.asViewCatalog, ident))
         .getOrElse(u)
 
+    case p @ Project(_, child) if child.resolved && hasViewColumnByOrdinal(p) =>
+      p.transformExpressions { case GetViewColumnByOrdinal(viewName, ordinal, expectedName) =>
+        resolveViewColumn(viewName, ordinal, expectedName, child.output)
+      }
+
     case c @ CreateIcebergView(
           ResolvedIdentifier(_, _),
           _,
@@ -82,6 +93,25 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
         query = aliased,
         queryColumnNames = query.schema.fieldNames.toIndexedSeq,
         rewritten = true)
+  }
+
+  private def hasViewColumnByOrdinal(project: Project): Boolean =
+    project.projectList.exists(_.exists(_.isInstanceOf[GetViewColumnByOrdinal]))
+
+  private def resolveViewColumn(
+      viewName: String,
+      ordinal: Int,
+      expectedName: String,
+      output: Seq[Attribute]): Attribute = {
+    val actualName = if (ordinal < output.length) Some(output(ordinal).name) else None
+    if (!actualName.exists(conf.resolver(_, expectedName))) {
+      throw new IcebergAnalysisException(
+        s"Cannot read view $viewName: expected query column `$expectedName` at position $ordinal " +
+          s"but found ${actualName.map(name => s"`$name`").getOrElse("no column")}. " +
+          "Re-create the view by running CREATE OR REPLACE VIEW")
+    }
+
+    output(ordinal)
   }
 
   private def aliasColumns(
@@ -115,8 +145,14 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
     // This logic differs from how Spark handles views in SessionCatalog.fromCatalogTable.
     // BINDING is more strict because it doesn't allow resolution by field name.
     val compensate = viewSchemaMode == SparkSQLProperties.VIEW_SCHEMA_MODE_COMPENSATION
+    val queryColumnNames = view.queryColumnNames
+    val queryColumnNamesMatchSchema = queryColumnNames.length == view.schema.length
     val aliases = view.schema.fields.zipWithIndex.map { case (expected, pos) =>
-      val attr = GetColumnByOrdinal(pos, expected.dataType)
+      val attr = if (queryColumnNamesMatchSchema) {
+        GetViewColumnByOrdinal(nameParts.quoted, pos, queryColumnNames(pos))
+      } else {
+        GetColumnByOrdinal(pos, expected.dataType)
+      }
       val cast = if (compensate) {
         Cast(attr, expected.dataType, ansiEnabled = true)
       } else {
@@ -207,5 +243,16 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
 
   private def isBuiltinFunction(name: String): Boolean = {
     catalogManager.v1SessionCatalog.isBuiltinFunction(FunctionIdentifier(name))
+  }
+}
+
+object ResolveViews {
+  private case class GetViewColumnByOrdinal(viewName: String, ordinal: Int, expectedName: String)
+      extends LeafExpression
+      with Unevaluable
+      with NonSQLExpression {
+    override def dataType: DataType = throw new UnresolvedException("dataType")
+    override def nullable: Boolean = throw new UnresolvedException("nullable")
+    override lazy val resolved = false
   }
 }
