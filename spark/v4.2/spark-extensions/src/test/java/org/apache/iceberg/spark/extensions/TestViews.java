@@ -487,6 +487,61 @@ public class TestViews extends ExtensionsTestBase {
   }
 
   @Test
+  public void readFromTrinoViewAfterAddingColumnFirst() throws NoSuchTableException {
+    insertRows(10);
+    String viewName = viewName("trinoViewWithoutQueryColumnNames");
+    String sql = String.format("SELECT * FROM %s", tableName);
+
+    viewCatalog()
+        .buildView(TableIdentifier.of(NAMESPACE, viewName))
+        .withQuery("trino", sql)
+        .withDefaultNamespace(NAMESPACE)
+        .withDefaultCatalog(catalogName)
+        .withSchema(schema(sql))
+        .create();
+
+    sql("ALTER TABLE %s ADD COLUMN new_col INT FIRST", tableName);
+
+    assertThat(sql("SELECT * FROM %s", viewName))
+        .containsExactlyInAnyOrderElementsOf(
+            IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> row(i, Integer.toString(i * 2)))
+                .collect(Collectors.toList()));
+  }
+
+  @Test
+  public void readFromSelectStarJoinViewFailsAfterAddingDuplicateColumnName()
+      throws NoSuchTableException {
+    insertRows(1);
+    String otherTable = viewName("other_table");
+    sql(
+        "CREATE TABLE IF NOT EXISTS %s (category STRING)%s",
+        otherTable, catalogName.equals(SPARK_CATALOG) ? " USING iceberg" : "");
+    sql("INSERT INTO %s VALUES ('c')", otherTable);
+    String viewName = viewName("joinView");
+    sql("CREATE VIEW %s AS SELECT * FROM %s CROSS JOIN %s", viewName, tableName, otherTable);
+    assertThat(sql("SELECT * FROM %s", viewName)).containsExactly(row(1, "2", "c"));
+
+    sql("ALTER TABLE %s ADD COLUMN category STRING", tableName);
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "[INCOMPATIBLE_VIEW_SCHEMA_CHANGE] The SQL query of view `%s`.`%s`.`%s` has an "
+                + "incompatible schema change and column category cannot be resolved. Expected 1 "
+                + "columns named category but got [category,category].\nPlease try to re-create "
+                + "the view by running: CREATE OR REPLACE VIEW %s.%s.%s AS SELECT * FROM %s "
+                + "CROSS JOIN %s. SQLSTATE: 51024",
+            catalogName,
+            NAMESPACE,
+            viewName,
+            catalogName,
+            NAMESPACE,
+            viewName,
+            tableName,
+            otherTable);
+  }
+
+  @Test
   public void readFromViewHiddenByTempView() throws NoSuchTableException {
     insertRows(10);
     String viewName = viewName("viewHiddenByTempView");

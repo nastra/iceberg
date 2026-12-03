@@ -71,8 +71,8 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
         .getOrElse(u)
 
     case p @ Project(_, child) if child.resolved && hasViewColumnByOrdinal(p) =>
-      p.transformExpressions { case GetViewColumnByOrdinal(viewName, ordinal, expectedName) =>
-        resolveViewColumn(viewName, ordinal, expectedName, child.output)
+      p.transformExpressions { case column: GetViewColumnByOrdinal =>
+        resolveViewColumn(column, child.output)
       }
 
     case c @ CreateIcebergView(
@@ -99,20 +99,37 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
     project.projectList.exists(_.exists(_.isInstanceOf[GetViewColumnByOrdinal]))
 
   private def resolveViewColumn(
-      viewName: String,
-      ordinal: Int,
-      expectedName: String,
+      column: GetViewColumnByOrdinal,
       output: Seq[Attribute]): Attribute = {
-    val actualName = if (ordinal < output.length) Some(output(ordinal).name) else None
-    if (!actualName.exists(conf.resolver(_, expectedName))) {
-      throw new IcebergAnalysisException(
-        s"Cannot read view $viewName: expected query column `$expectedName` at position $ordinal " +
-          s"but found ${actualName.map(name => s"`$name`").getOrElse("no column")}. " +
-          "Re-create the view by running CREATE OR REPLACE VIEW")
+    val actualName = output.lift(column.ordinal).map(_.name)
+    if (!column.queryColumnNamesMatchSchema && actualName.isDefined &&
+      !output.exists(attr => conf.resolver(attr.name, column.expectedName))) {
+      // view schema names can differ from query output names for engines that don't write
+      // Spark's spark.query-column-names property, so fall back to returning the ordinal
+      return output(column.ordinal)
     }
 
-    output(ordinal)
+    if (!actualName.exists(conf.resolver(_, column.expectedName))) {
+      throw staleViewError(
+        column.viewName,
+        s"expected query column `${column.expectedName}` at position ${column.ordinal} " +
+          s"but found ${actualName.map(name => s"`$name`").getOrElse("no column")}")
+    }
+
+    val nameCount = output.count(attr => conf.resolver(attr.name, column.expectedName))
+    if (column.queryColumnNamesMatchSchema && nameCount != column.expectedNameCount) {
+      throw staleViewError(
+        column.viewName,
+        s"expected ${column.expectedNameCount} query column(s) named `${column.expectedName}` " +
+          s"but found $nameCount")
+    }
+
+    output(column.ordinal)
   }
+
+  private def staleViewError(viewName: String, reason: String): IcebergAnalysisException =
+    new IcebergAnalysisException(
+      s"Cannot read view $viewName: $reason. Re-create the view by running CREATE OR REPLACE VIEW")
 
   private def aliasColumns(
       plan: LogicalPlan,
@@ -145,14 +162,20 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
     // This logic differs from how Spark handles views in SessionCatalog.fromCatalogTable.
     // BINDING is more strict because it doesn't allow resolution by field name.
     val compensate = viewSchemaMode == SparkSQLProperties.VIEW_SCHEMA_MODE_COMPENSATION
-    val queryColumnNames = view.queryColumnNames
-    val queryColumnNamesMatchSchema = queryColumnNames.length == view.schema.length
+    val queryColumnNamesMatchSchema = view.queryColumnNames.length == view.schema.length
+    val queryColumnNames = if (queryColumnNamesMatchSchema) {
+      view.queryColumnNames
+    } else {
+      view.schema.fieldNames
+    }
     val aliases = view.schema.fields.zipWithIndex.map { case (expected, pos) =>
-      val attr = if (queryColumnNamesMatchSchema) {
-        GetViewColumnByOrdinal(nameParts.quoted, pos, queryColumnNames(pos))
-      } else {
-        GetColumnByOrdinal(pos, expected.dataType)
-      }
+      val attr = GetViewColumnByOrdinal(
+        nameParts.quoted,
+        pos,
+        queryColumnNames(pos),
+        queryColumnNames.count(conf.resolver(_, queryColumnNames(pos))),
+        queryColumnNamesMatchSchema,
+        expected.dataType)
       val cast = if (compensate) {
         Cast(attr, expected.dataType, ansiEnabled = true)
       } else {
@@ -247,11 +270,16 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
 }
 
 object ResolveViews {
-  private case class GetViewColumnByOrdinal(viewName: String, ordinal: Int, expectedName: String)
+  private case class GetViewColumnByOrdinal(
+      viewName: String,
+      ordinal: Int,
+      expectedName: String,
+      expectedNameCount: Int,
+      queryColumnNamesMatchSchema: Boolean,
+      dataType: DataType)
       extends LeafExpression
       with Unevaluable
       with NonSQLExpression {
-    override def dataType: DataType = throw new UnresolvedException("dataType")
     override def nullable: Boolean = throw new UnresolvedException("nullable")
     override lazy val resolved = false
   }
