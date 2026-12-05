@@ -375,6 +375,36 @@ public class TestViews extends ExtensionsTestBase {
   }
 
   @Test
+  public void readFromTrinoJoinViewFailsAfterAddingDuplicateColumnName()
+      throws NoSuchTableException {
+    insertRows(1);
+    String otherTable = viewName("other_table");
+    sql(
+        "CREATE TABLE IF NOT EXISTS %s (category STRING)%s",
+        otherTable, catalogName.equals(SPARK_CATALOG) ? " USING iceberg" : "");
+    sql("INSERT INTO %s VALUES ('c')", otherTable);
+    String viewName = viewName("trinoJoinView");
+    String sql = String.format("SELECT * FROM %s CROSS JOIN %s", tableName, otherTable);
+
+    viewCatalog()
+        .buildView(TableIdentifier.of(NAMESPACE, viewName))
+        .withQuery("trino", sql)
+        .withDefaultNamespace(NAMESPACE)
+        .withDefaultCatalog(catalogName)
+        .withSchema(schema(sql))
+        .create();
+    assertThat(sql("SELECT * FROM %s", viewName)).containsExactly(row(1, "2", "c"));
+
+    sql("ALTER TABLE %s ADD COLUMN category STRING", tableName);
+    assertThatThrownBy(() -> sql("SELECT * FROM %s", viewName))
+        .isInstanceOf(AnalysisException.class)
+        .hasMessage(
+            "Cannot read view %s: expected 1 query column(s) named `category` but found 2. "
+                + "Re-create the view by running CREATE OR REPLACE VIEW",
+            viewName);
+  }
+
+  @Test
   public void readFromSelectStarViewFailsAfterAddingColumnFirst() throws NoSuchTableException {
     insertRows(10);
     String viewName = viewName("selectStarView");

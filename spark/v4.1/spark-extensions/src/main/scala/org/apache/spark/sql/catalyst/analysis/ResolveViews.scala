@@ -117,7 +117,8 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
     }
 
     val nameCount = output.count(attr => conf.resolver(attr.name, column.expectedName))
-    if (column.queryColumnNamesMatchSchema && nameCount != column.expectedNameCount) {
+    if ((column.queryColumnNamesMatchSchema || output.length > column.viewColumnCount) &&
+      nameCount != column.expectedNameCount) {
       throw staleViewError(
         column.viewName,
         s"expected ${column.expectedNameCount} query column(s) named `${column.expectedName}` " +
@@ -175,6 +176,7 @@ case class ResolveViews(spark: SparkSession) extends Rule[LogicalPlan] with Look
         queryColumnNames(pos),
         queryColumnNames.count(conf.resolver(_, queryColumnNames(pos))),
         queryColumnNamesMatchSchema,
+        view.schema.length,
         expected.dataType)
       val cast = if (compensate) {
         Cast(attr, expected.dataType, ansiEnabled = true)
@@ -276,6 +278,7 @@ object ResolveViews {
       expectedName: String,
       expectedNameCount: Int,
       queryColumnNamesMatchSchema: Boolean,
+      viewColumnCount: Int,
       dataType: DataType)
       extends LeafExpression
       with Unevaluable
